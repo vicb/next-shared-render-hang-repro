@@ -1,0 +1,658 @@
+Prototype fix: don't let hung or abandoned shared work block a key forever.
+
+Applies to vercel/next.js at v16.5.3: git apply next-16.5.3.patch
+
+- Batcher (ISR ResponseCache): pending work older than maxPendingAgeMs is not
+  joined, and callers waiting on it stop waiting at that age; cleanup only
+  removes its own entry; work that rejects while still registered (its request
+  was cancelled) is evicted and marked abandoned, and every waiting caller
+  retries.
+- use-cache-wrapper: the same for crossRequestPendingCacheInvocations (fills),
+  and the age limit for backgroundRevalidations.
+- The limit is SHARED_WORK_LIMIT_MS (default 60000). A real fix would take it
+  from the config (staticPageGenerationTimeout, experimental.useCacheTimeout).
+
+diff --git a/packages/next/src/lib/batcher.test.ts b/packages/next/src/lib/batcher.test.ts
+index 86387dfe47c..96bc78adf93 100644
+--- a/packages/next/src/lib/batcher.test.ts
++++ b/packages/next/src/lib/batcher.test.ts
+@@ -75,4 +75,175 @@ describe('Batcher', () => {
+       expect(workFn).toHaveBeenCalledTimes(1)
+     })
+   })
++
++  describe('maxPendingAgeMs', () => {
++    let now: number
++    beforeEach(() => {
++      now = 1_000_000
++      jest.spyOn(Date, 'now').mockImplementation(() => now)
++    })
++    afterEach(() => {
++      jest.restoreAllMocks()
++    })
++
++    const never = () => new Promise<number>(() => {})
++
++    it('joins pending work younger than the limit', async () => {
++      const batcher = Batcher.create<string, number>({ maxPendingAgeMs: 1000 })
++      let resolve!: (value: number) => void
++      const workFn = jest.fn(() => new Promise<number>((r) => (resolve = r)))
++
++      const first = batcher.batch('key', workFn)
++      now += 999
++      const second = batcher.batch('key', workFn)
++      await Promise.resolve()
++      resolve(42)
++
++      await expect(first).resolves.toBe(42)
++      await expect(second).resolves.toBe(42)
++      expect(workFn).toHaveBeenCalledTimes(1)
++    })
++
++    it('starts new work instead of joining work older than the limit', async () => {
++      const batcher = Batcher.create<string, number>({ maxPendingAgeMs: 1000 })
++      const hung = jest.fn(never)
++
++      void batcher.batch('key', hung)
++      now += 1000
++
++      await expect(
++        batcher.batch('key', () => Promise.resolve(42))
++      ).resolves.toBe(42)
++      expect(hung).toHaveBeenCalledTimes(1)
++    })
++
++    it("doesn't let old work remove the work that replaced it", async () => {
++      const batcher = Batcher.create<string, number>({ maxPendingAgeMs: 1000 })
++      let resolveOld!: (value: number) => void
++      void batcher.batch(
++        'key',
++        () => new Promise<number>((r) => (resolveOld = r))
++      )
++      now += 1000
++      let resolveNew!: (value: number) => void
++      const replacement = batcher.batch(
++        'key',
++        () => new Promise<number>((r) => (resolveNew = r))
++      )
++      await Promise.resolve()
++
++      // The old work completes: the replacement must stay registered.
++      resolveOld(1)
++      await new Promise((r) => setImmediate(r))
++      const joiner = jest.fn(never)
++      const joined = batcher.batch('key', joiner)
++      resolveNew(2)
++
++      await expect(replacement).resolves.toBe(2)
++      await expect(joined).resolves.toBe(2)
++      expect(joiner).not.toHaveBeenCalled()
++    })
++
++    it('joins forever without a limit', async () => {
++      const batcher = Batcher.create<string, number>()
++      const workFn = jest.fn(never)
++
++      void batcher.batch('key', workFn)
++      now += 1e9
++      void batcher.batch('key', workFn)
++
++      expect(workFn).toHaveBeenCalledTimes(1)
++    })
++  })
++
++  describe('abandoned work', () => {
++    it('evicts and retries work that rejected without completing', async () => {
++      const batcher = Batcher.create<string, number>()
++      const error = new Error('the request of the work was cancelled')
++      // The work's promise rejects while the work itself never completes, like
++      // a promise from a cancelled request on a serverless runtime.
++      const abandoned = jest.fn(({ resolve }) => {
++        resolve(Promise.reject(error))
++        return new Promise<number>(() => {})
++      })
++
++      const owner = batcher.batch('key', abandoned)
++      const joiner = batcher.batch('key', () => Promise.resolve(42))
++
++      await expect(owner).rejects.toBe(error)
++      await expect(joiner).resolves.toBe(42)
++      expect(abandoned).toHaveBeenCalledTimes(1)
++    })
++
++    it('still rejects joiners when the work itself fails', async () => {
++      const batcher = Batcher.create<string, number>()
++      const error = new Error('failed')
++      const retry = jest.fn().mockResolvedValue(42)
++
++      const owner = batcher.batch('key', () => Promise.reject(error))
++      const joiner = batcher.batch('key', retry)
++
++      await expect(owner).rejects.toBe(error)
++      await expect(joiner).rejects.toBe(error)
++      expect(retry).not.toHaveBeenCalled()
++    })
++  })
++
++  describe('callers waiting on hung or abandoned work', () => {
++    afterEach(() => {
++      jest.useRealTimers()
++    })
++
++    const never = () => new Promise<number>(() => {})
++
++    it('stop waiting when the work reaches the limit, and start new work', async () => {
++      jest.useFakeTimers({ now: 1_000_000 })
++      const batcher = Batcher.create<string, number>({ maxPendingAgeMs: 1000 })
++      let resolveRetry!: (value: number) => void
++      const retry = jest.fn(
++        () => new Promise<number>((r) => (resolveRetry = r))
++      )
++
++      void batcher.batch('key', never)
++      await jest.advanceTimersByTimeAsync(500)
++      const first = batcher.batch('key', retry)
++      const second = batcher.batch('key', retry)
++      await jest.advanceTimersByTimeAsync(499)
++      expect(retry).not.toHaveBeenCalled()
++      await jest.advanceTimersByTimeAsync(1)
++      resolveRetry(42)
++
++      await expect(first).resolves.toBe(42)
++      await expect(second).resolves.toBe(42)
++      expect(retry).toHaveBeenCalledTimes(1)
++    })
++
++    it('all retry on abandoned work, and share the new work', async () => {
++      const batcher = Batcher.create<string, number>()
++      const error = new Error('the request of the work was cancelled')
++      const abandoned = ({
++        resolve,
++      }: {
++        resolve: (value: Promise<number>) => void
++      }) => {
++        resolve(Promise.reject(error))
++        return never()
++      }
++      let resolveRetry!: (value: number) => void
++      const retry = jest.fn(
++        () => new Promise<number>((r) => (resolveRetry = r))
++      )
++
++      const owner = batcher.batch('key', abandoned)
++      const first = batcher.batch('key', retry)
++      const second = batcher.batch('key', retry)
++
++      await expect(owner).rejects.toBe(error)
++      await new Promise((r) => setImmediate(r))
++      resolveRetry(42)
++      await expect(first).resolves.toBe(42)
++      await expect(second).resolves.toBe(42)
++      expect(retry).toHaveBeenCalledTimes(1)
++    })
++  })
+ })
+diff --git a/packages/next/src/lib/batcher.ts b/packages/next/src/lib/batcher.ts
+index eb59bcc988b..47f0404ad20 100644
+--- a/packages/next/src/lib/batcher.ts
++++ b/packages/next/src/lib/batcher.ts
+@@ -9,6 +9,11 @@ type CacheKeyFn<K, C extends string | number | null> = (
+ type BatcherOptions<K, C extends string | number | null> = {
+   cacheKeyFn?: CacheKeyFn<K, C>
+   schedulerFn?: SchedulerFn<void>
++  /**
++   * Pending work older than this is not joined: the next call starts new work
++   * instead. Joined forever by default.
++   */
++  maxPendingAgeMs?: number
+ }
+ 
+ type WorkFnContext<V, K> = {
+@@ -18,12 +23,20 @@ type WorkFnContext<V, K> = {
+ 
+ type WorkFn<V, K> = (context: WorkFnContext<V, K>) => Promise<V>
+ 
++type Pending<V> = {
++  promise: Promise<V>
++  /** When the work was started, see `maxPendingAgeMs` */
++  startedAt: number
++  /** Set once the work has been evicted, see `join` */
++  abandoned?: true
++}
++
+ /**
+  * A wrapper for a function that will only allow one call to the function to
+  * execute at a time.
+  */
+ export class Batcher<K, V, C extends string | number | null> {
+-  private readonly pending = new Map<C, Promise<V>>()
++  private readonly pending = new Map<C, Pending<V>>()
+ 
+   protected constructor(
+     private readonly cacheKeyFn?: CacheKeyFn<K, C>,
+@@ -32,7 +45,8 @@ export class Batcher<K, V, C extends string | number | null> {
+      * executed. This defaults to a function that will execute the function
+      * immediately.
+      */
+-    private readonly schedulerFn: SchedulerFn<void> = (fn) => fn()
++    private readonly schedulerFn: SchedulerFn<void> = (fn) => fn(),
++    private readonly maxPendingAgeMs = Infinity
+   ) {}
+ 
+   /**
+@@ -50,7 +64,11 @@ export class Batcher<K, V, C extends string | number | null> {
+   public static create<K, V, C extends string | number | null>(
+     options?: BatcherOptions<K, C>
+   ): Batcher<K, V, C> {
+-    return new Batcher<K, V, C>(options?.cacheKeyFn, options?.schedulerFn)
++    return new Batcher<K, V, C>(
++      options?.cacheKeyFn,
++      options?.schedulerFn,
++      options?.maxPendingAgeMs
++    )
+   }
+ 
+   /**
+@@ -59,6 +77,10 @@ export class Batcher<K, V, C extends string | number | null> {
+    * made, but only one will be executed at a time. The result of the first
+    * call will be returned to all callers.
+    *
++   * Work that hangs doesn't block the key forever: work older than
++   * `maxPendingAgeMs` is not joined, and callers already waiting on it stop
++   * waiting once it reaches that age. See `join`.
++   *
+    * @param key the key to use for the cache
+    * @param fn the function to wrap
+    * @returns a promise that resolves to the result of the function
+@@ -70,10 +92,15 @@ export class Batcher<K, V, C extends string | number | null> {
+     }
+ 
+     const pending = this.pending.get(cacheKey)
+-    if (pending) return pending
++    if (pending && Date.now() - pending.startedAt < this.maxPendingAgeMs) {
++      return this.join(cacheKey, pending, key, fn)
++    }
+ 
++    // Older work is left to settle on its own, its cleanup won't remove the new
++    // entry.
+     const { promise, resolve, reject } = createPromiseWithResolvers<V>()
+-    this.pending.set(cacheKey, promise)
++    const entry: Pending<V> = { promise, startedAt: Date.now() }
++    this.pending.set(cacheKey, entry)
+ 
+     this.schedulerFn(async () => {
+       try {
+@@ -85,10 +112,68 @@ export class Batcher<K, V, C extends string | number | null> {
+       } catch (err) {
+         reject(err)
+       } finally {
+-        this.pending.delete(cacheKey)
++        this.removePending(cacheKey, entry)
+       }
+     })
+ 
+     return promise
+   }
++
++  /**
++   * Waits for the result of work started by another call.
++   *
++   * The caller retries, replacing the work or joining its replacement, when:
++   * - the work reaches `maxPendingAgeMs` (it may have hung). The check runs in
++   *   this caller, because timers of the caller that started the work may
++   *   never fire (serverless runtimes cancel them with its request);
++   * - the work rejects without having completed: its request was cancelled
++   *   (e.g. by a serverless runtime) before its cleanup ran. Work that fails
++   *   on its own is removed by its cleanup before callers see the error, so
++   *   they still get the error.
++   *
++   * @param cacheKey the key the work is registered under
++   * @param entry the pending work
++   * @param key see `batch`
++   * @param fn see `batch`
++   * @returns the result of the work, or of the work that replaced it
++   * @throws the error of the work when it failed on its own
++   */
++  private async join(
++    cacheKey: C,
++    entry: Pending<V>,
++    key: K,
++    fn: WorkFn<V, K>
++  ): Promise<V> {
++    const expired = Symbol('expired')
++    let timer: ReturnType<typeof setTimeout> | undefined
++    try {
++      const result = await Promise.race([
++        entry.promise,
++        new Promise<typeof expired>((resolve) => {
++          if (Number.isFinite(this.maxPendingAgeMs)) {
++            timer = setTimeout(
++              () => resolve(expired),
++              entry.startedAt + this.maxPendingAgeMs - Date.now()
++            )
++          }
++        }),
++      ])
++      if (result !== expired) return result
++    } catch (err) {
++      if (this.pending.get(cacheKey) !== entry && !entry.abandoned) throw err
++    } finally {
++      clearTimeout(timer)
++    }
++    // Other callers waiting on the same work retry too, and join the new work.
++    entry.abandoned = true
++    this.removePending(cacheKey, entry)
++    return this.batch(key, fn)
++  }
++
++  private removePending(cacheKey: C, entry: Pending<V>) {
++    // Old work may have been replaced, see `maxPendingAgeMs`
++    if (this.pending.get(cacheKey) === entry) {
++      this.pending.delete(cacheKey)
++    }
++  }
+ }
+diff --git a/packages/next/src/server/lib/shared-work-limit.ts b/packages/next/src/server/lib/shared-work-limit.ts
+new file mode 100644
+index 00000000000..af601c3e260
+--- /dev/null
++++ b/packages/next/src/server/lib/shared-work-limit.ts
+@@ -0,0 +1,23 @@
++/**
++ * Returns how long work shared across requests may stay pending and still be
++ * joined by another request.
++ *
++ * Concurrent requests share pending work (ISR renders, "use cache" fills and
++ * background revalidations). If that work hangs, or the runtime cancels the
++ * request that runs it before its cleanup runs (serverless runtimes cancel a
++ * request and its timers once its time limit is reached), every later request
++ * for the same key would join it and wait forever. Work older than this limit
++ * is not joined: the next request replaces it with new work instead.
++ *
++ * This is checked by the request that finds the pending work, because timers
++ * armed by the request that started it may never fire.
++ *
++ * TODO: derive from the config (e.g. `staticPageGenerationTimeout` and
++ * `experimental.useCacheTimeout`) instead of an environment variable.
++ *
++ * @returns the limit in milliseconds, `SHARED_WORK_LIMIT_MS` or 60s by default
++ */
++export function getSharedWorkLimitMs(): number {
++  const limit = Number(process.env.SHARED_WORK_LIMIT_MS)
++  return Number.isFinite(limit) && limit > 0 ? limit : 60_000
++}
+diff --git a/packages/next/src/server/response-cache/index.ts b/packages/next/src/server/response-cache/index.ts
+index ad0ac423891..464e3fcbe41 100644
+--- a/packages/next/src/server/response-cache/index.ts
++++ b/packages/next/src/server/response-cache/index.ts
+@@ -15,6 +15,7 @@ import { Batcher } from '../../lib/batcher'
+ import { LRUCache } from '../lib/lru-cache'
+ import { warnOnce } from '../../build/output/log'
+ import { scheduleOnNextTick } from '../../lib/scheduler'
++import { getSharedWorkLimitMs } from '../lib/shared-work-limit'
+ import {
+   fromResponseCacheEntry,
+   routeKindToIncrementalCacheKind,
+@@ -132,6 +133,8 @@ export default class ResponseCache implements ResponseCacheBase {
+     // `pendingResponses` to ensure that any any other calls will reuse the
+     // same promise until we've fully finished our work.
+     schedulerFn: scheduleOnNextTick,
++    // Don't join a render that may have hung, or whose request was cancelled.
++    maxPendingAgeMs: getSharedWorkLimitMs(),
+   })
+ 
+   private readonly revalidateBatcher = Batcher.create<
+@@ -142,6 +145,8 @@ export default class ResponseCache implements ResponseCacheBase {
+     // `pendingResponses` to ensure that any any other calls will reuse the
+     // same promise until we've fully finished our work.
+     schedulerFn: scheduleOnNextTick,
++    // Don't join a render that may have hung, or whose request was cancelled.
++    maxPendingAgeMs: getSharedWorkLimitMs(),
+   })
+ 
+   /**
+diff --git a/packages/next/src/server/use-cache/use-cache-wrapper.ts b/packages/next/src/server/use-cache/use-cache-wrapper.ts
+index 3eb9750d7ae..137cc805eb6 100644
+--- a/packages/next/src/server/use-cache/use-cache-wrapper.ts
++++ b/packages/next/src/server/use-cache/use-cache-wrapper.ts
+@@ -128,6 +128,7 @@ import {
+   SESSION_DATA,
+ } from '../resume-data-cache/cache-store'
+ import { createLazyResult, isResolvedLazyResult } from '../lib/lazy-result'
++import { getSharedWorkLimitMs } from '../lib/shared-work-limit'
+ import {
+   abortOnDynamicAccess,
+   dynamicAccessAsyncStorage,
+@@ -321,6 +322,7 @@ class ResolvableSharedCacheResult {
+     retentionMap?: Map<string, Promise<SharedCacheResult>>
+   ): void {
+     map.set(key, this.deferred.promise)
++    markSharedWorkStarted(this.deferred.promise)
+     this.registrations.push({ map, key, retentionMap })
+   }
+ 
+@@ -357,7 +359,7 @@ class ResolvableSharedCacheResult {
+    */
+   private cleanup(): void {
+     for (const { map, key } of this.registrations) {
+-      map.delete(key)
++      deleteIfRegistered(map, key, this.deferred.promise)
+     }
+   }
+ 
+@@ -368,7 +370,7 @@ class ResolvableSharedCacheResult {
+    */
+   private cleanupAndRetain(): void {
+     for (const { map, key, retentionMap } of this.registrations) {
+-      map.delete(key)
++      deleteIfRegistered(map, key, this.deferred.promise)
+       retentionMap?.set(key, this.deferred.promise)
+     }
+   }
+@@ -388,6 +390,103 @@ const crossRequestPendingCacheInvocations = new Map<
+ // and cache writes finish.
+ const backgroundRevalidations = new Map<string, Promise<void>>()
+ 
++/**
++ * Start time of the work registered in the module-scope maps above. Work older
++ * than `getSharedWorkLimitMs()` is not joined, so an invocation that hangs, or
++ * whose request was cancelled before its cleanup ran, doesn't block its key for
++ * the lifetime of the process.
++ */
++const sharedWorkStartTimes = new WeakMap<Promise<unknown>, number>()
++
++/**
++ * Records the start of shared work, once.
++ *
++ * @param promise the promise registered for the work
++ */
++function markSharedWorkStarted(promise: Promise<unknown>): void {
++  if (!sharedWorkStartTimes.has(promise)) {
++    sharedWorkStartTimes.set(promise, Date.now())
++  }
++}
++
++/**
++ * Returns pending shared work if it can still be joined.
++ *
++ * @param promise the registered work, if any
++ * @returns the work, or `undefined` when there is none or it is too old
++ */
++function joinableSharedWork<T extends Promise<unknown>>(
++  promise: T | undefined
++): T | undefined {
++  const startedAt = promise && sharedWorkStartTimes.get(promise)
++  return startedAt === undefined ||
++    Date.now() - startedAt < getSharedWorkLimitMs()
++    ? promise
++    : undefined
++}
++
++/**
++ * Shared work evicted by a request that joined it. Other requests waiting on it
++ * retry too, instead of failing.
++ */
++const abandonedSharedWork = new WeakSet<Promise<unknown>>()
++
++const SHARED_WORK_EXPIRED = Symbol('shared work expired')
++
++/**
++ * Waits for `result`, which depends on shared work, until that work reaches
++ * `getSharedWorkLimitMs()`.
++ *
++ * The request waiting on the work checks the limit itself, because timers of
++ * the request that started the work may never fire (serverless runtimes cancel
++ * them with its request).
++ *
++ * @param work the registered shared work
++ * @param result what to wait for
++ * @returns the result, or `SHARED_WORK_EXPIRED` once the work reaches the limit
++ * @throws the rejection of `result`
++ */
++async function untilSharedWorkExpires<T>(
++  work: Promise<unknown>,
++  result: Promise<T>
++): Promise<T | typeof SHARED_WORK_EXPIRED> {
++  const startedAt = sharedWorkStartTimes.get(work)
++  if (startedAt === undefined) {
++    return result
++  }
++  let timer: ReturnType<typeof setTimeout> | undefined
++  try {
++    return await Promise.race([
++      result,
++      new Promise<typeof SHARED_WORK_EXPIRED>((resolve) => {
++        timer = setTimeout(
++          () => resolve(SHARED_WORK_EXPIRED),
++          startedAt + getSharedWorkLimitMs() - Date.now()
++        )
++      }),
++    ])
++  } finally {
++    clearTimeout(timer)
++  }
++}
++
++/**
++ * Removes `key` from `map` only if it is still registered for `promise`.
++ *
++ * @param map the map to remove the key from
++ * @param key the key
++ * @param promise the work the key must still be registered for
++ */
++function deleteIfRegistered<T>(
++  map: Map<string, T>,
++  key: string,
++  promise: T
++): void {
++  if (map.get(key) === promise) {
++    map.delete(key)
++  }
++}
++
+ // The first argument at each call site is the full directive that produced
+ // the invocation, e.g. "'use cache'" or "'use cache: remote'".
+ const debug = process.env.NEXT_PRIVATE_DEBUG_CACHE
+@@ -3315,7 +3414,9 @@ export async function cache(
+       while (stream === undefined) {
+         const crossRequestPendingCacheInvocation = skipCrossRequestDedupe
+           ? undefined
+-          : crossRequestPendingCacheInvocations.get(cacheHandlerKey)
++          : joinableSharedWork(
++              crossRequestPendingCacheInvocations.get(cacheHandlerKey)
++            )
+ 
+         if (crossRequestPendingCacheInvocation) {
+           const cacheSignal = getCacheSignal(workUnitStore)
+@@ -3326,7 +3427,51 @@ export async function cache(
+             'joining pending cross-request invocation',
+             cacheHandlerKey
+           )
+-          const sharedCacheResult = await crossRequestPendingCacheInvocation
++          let sharedCacheResult: SharedCacheResult | undefined
++          try {
++            const joined = await untilSharedWorkExpires(
++              crossRequestPendingCacheInvocation,
++              crossRequestPendingCacheInvocation.then(async (result) => {
++                if (result.type === 'cached') {
++                  await result.entry.pendingCompletion
++                }
++                return result
++              })
++            )
++            if (joined !== SHARED_WORK_EXPIRED) {
++              sharedCacheResult = joined
++            }
++          } catch (error) {
++            // A fill that fails is removed by its cleanup before joiners see
++            // the failure. Still registered, or evicted by another joiner, it
++            // didn't complete: its request was cancelled (e.g. by a serverless
++            // runtime).
++            if (
++              crossRequestPendingCacheInvocations.get(cacheHandlerKey) !==
++                crossRequestPendingCacheInvocation &&
++              !abandonedSharedWork.has(crossRequestPendingCacheInvocation)
++            ) {
++              throw error
++            }
++          }
++
++          if (sharedCacheResult === undefined) {
++            // The fill reached the limit, or was abandoned: replace it, or join
++            // its replacement. Other joiners do the same.
++            debug?.(
++              logPrefix,
++              'pending cross-request invocation hung or was abandoned, retrying',
++              cacheHandlerKey
++            )
++            abandonedSharedWork.add(crossRequestPendingCacheInvocation)
++            deleteIfRegistered(
++              crossRequestPendingCacheInvocations,
++              cacheHandlerKey,
++              crossRequestPendingCacheInvocation
++            )
++            cacheSignal?.endRead()
++            continue
++          }
+ 
+           if (sharedCacheResult.type === 'cached') {
+             // Verify root params before forking the stream. The shared
+@@ -3495,7 +3640,9 @@ export async function cache(
+           // Record an existing revalidation before `get()` so a stale result
+           // does not start another revalidation. The existing revalidation may
+           // finish and remove its map entry before the lookup returns.
+-          observedRevalidation = backgroundRevalidations.get(cacheHandlerKey)
++          observedRevalidation = joinableSharedWork(
++            backgroundRevalidations.get(cacheHandlerKey)
++          )
+           entry = await cacheHandler.get(cacheHandlerKey, implicitTags)
+ 
+           // Check if this is a redirect entry (coarse key → specific key).
+@@ -3513,8 +3660,9 @@ export async function cache(
+               cacheHandlerKey =
+                 cacheHandlerKeyBase +
+                 computeRootParamsCacheKeySuffix(rootParams, paramNames)
+-              observedRevalidation =
++              observedRevalidation = joinableSharedWork(
+                 backgroundRevalidations.get(cacheHandlerKey)
++              )
+               entry = await cacheHandler.get(cacheHandlerKey, implicitTags)
+             }
+           }
+@@ -3976,7 +4124,7 @@ export async function cache(
+             // The revalidation observed before the lookup may have finished.
+             observedRevalidation === undefined &&
+             // A new revalidation may have started since the lookup began.
+-            !backgroundRevalidations.has(cacheHandlerKey)
++            !joinableSharedWork(backgroundRevalidations.get(cacheHandlerKey))
+           ) {
+             const revalidateCacheHandlerKey = cacheHandlerKey
+             // Defer the call so synchronous setup errors reject the background
+@@ -4036,6 +4184,7 @@ export async function cache(
+               revalidateCacheHandlerKey,
+               revalidatePromise
+             )
++            markSharedWorkStarted(revalidatePromise)
+             revalidatePromise.catch((error) => {
+               debug?.(
+                 logPrefix,
